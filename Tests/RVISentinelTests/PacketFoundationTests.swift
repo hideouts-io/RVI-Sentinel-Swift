@@ -93,6 +93,30 @@ final class PacketFoundationTests: XCTestCase {
         XCTAssertEqual(try packetIPAddress("2001:0DB8:0:0:0:0:0:1").rawValue, "2001:db8::1")
     }
 
+    func testAbsentProtocolStackRemainsUnknownOnlyForNonNetworkRecords() throws {
+        let artifact = try foundationArtifact(source: .unknown, hashDigit: "c")
+        let values: [TSharkField: [String]] = [.frameNumber: ["1"], .frameTimeEpoch: ["1700000000.0"], .frameLength: ["64"]]
+        let record = try decodePacketRecord(packet: DecodedPacket(values: values), artifact: artifact)
+        XCTAssertTrue(record.protocolStack.isEmpty)
+        XCTAssertEqual(record.process.state, .unknown)
+        XCTAssertNil(record.transport)
+
+        var networkValues = values
+        networkValues[.ipv4Source] = ["192.0.2.1"]
+        XCTAssertThrowsError(try decodePacketRecord(packet: DecodedPacket(values: networkValues), artifact: artifact)) { error in
+            guard case PacketDomainError.invalidField(field: .frameProtocols, detail: _) = error else {
+                return XCTFail("Missing network protocol stack was accepted: \(error)")
+            }
+        }
+        networkValues[.ipv4Source] = nil
+        networkValues[.ipv4TTL] = ["64"]
+        XCTAssertThrowsError(try decodePacketRecord(packet: DecodedPacket(values: networkValues), artifact: artifact)) { error in
+            guard case PacketDomainError.invalidField(field: .frameProtocols, detail: _) = error else {
+                return XCTFail("Missing protocol stack hid a decoded IP field: \(error)")
+            }
+        }
+    }
+
     func testSessionGroupingIsBidirectionalAndScopedByMetadataAndArtifact() throws {
         let artifact = try foundationArtifact(source: .liveDeviceRVI, hashDigit: "a")
         var accumulator = try PacketIndexAccumulator(artifact: artifact, limits: PacketIndexLimits(maximumRecords: 20, maximumEstimatedBytes: 100_000))

@@ -32,10 +32,16 @@ func decodePacketRecord(packet: DecodedPacket, artifact: PacketCaptureArtifact) 
     guard capturedLength.map({ $0 <= length }) ?? true else {
         throw invalidPacketField(.frameCapturedLength, "captured length exceeds the wire length")
     }
-    let stackText = try requiredText(packet: packet, field: .frameProtocols, maximumBytes: 1_024)
-    let stack = stackText.lowercased().split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+    let stackValues = try boundedValues(packet: packet, field: .frameProtocols, maximumBytes: 1_024)
+    guard stackValues.count <= 1 else { throw invalidPacketField(.frameProtocols, "multiple protocol stacks cannot identify one record") }
+    let stack = stackValues.first.map { $0.lowercased().split(separator: ":", omittingEmptySubsequences: false).map(String.init) } ?? []
     guard stack.count <= 64, stack.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 95 || $0 == 45 || $0 == 46 }) }) else {
         throw invalidPacketField(.frameProtocols, "protocol stack contains unsupported token syntax or too many layers")
+    }
+    let frameOnlyFields: Set<TSharkField> = [.frameNumber, .frameFileOffset, .frameTimeEpoch, .frameLength,
+        .frameCapturedLength, .frameProtocols, .frameInterfaceName, .framePacketDirection]
+    guard !stack.isEmpty || packet.values.keys.allSatisfy({ frameOnlyFields.contains($0) }) else {
+        throw invalidPacketField(.frameProtocols, "decoded protocol fields require a protocol stack")
     }
     let ipv4Sources = try decodeAddresses(packet: packet, field: .ipv4Source, family: .ipv4)
     let ipv4Destinations = try decodeAddresses(packet: packet, field: .ipv4Destination, family: .ipv4)
