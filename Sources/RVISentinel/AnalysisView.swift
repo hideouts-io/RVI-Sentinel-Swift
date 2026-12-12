@@ -7,6 +7,33 @@ struct AnalysisView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
+            if appState.analysisResult != nil {
+                ScrollView { captureControls }
+                    .frame(maxHeight: 200)
+            } else {
+                captureControls
+            }
+            if let result = appState.analysisResult {
+                ScrollView(.horizontal) {
+                    Picker("Result", selection: $selectedResultTab) {
+                        ForEach(ResultTab.allCases) { tab in Text(tab.rawValue).tag(tab) }
+                    }
+                    .pickerStyle(.segmented)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityIdentifier(AccessibilityIdentifier.analysisResultPicker.rawValue)
+                }
+                resultView(result: result).id(appState.selectedAnalysisID)
+                    .frame(minHeight: 300, maxHeight: .infinity)
+            } else {
+                ContentUnavailableView("No analysis results", systemImage: "doc.text.magnifyingglass", description: Text("Choose an authorized capture. Analysis uses recorded metadata and captured hostname evidence. Current reverse DNS is a separate action."))
+            }
+        }
+        .padding(28)
+        .navigationTitle("Analysis")
+    }
+
+    private var captureControls: some View {
+        VStack(alignment: .leading, spacing: 18) {
             PageHeader(title: "Analysis", subtitle: "Local packet decoding with explicit evidence provenance and coverage", symbol: "waveform.path.ecg.rectangle")
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
@@ -48,19 +75,7 @@ struct AnalysisView: View {
                     .accessibilityIdentifier("analysis.capture.integrity")
             }
             AnalysisProgressView(progress: appState.analysisProgress, isAnalyzing: appState.isAnalyzing)
-            if let result = appState.analysisResult {
-                Picker("Result", selection: $selectedResultTab) {
-                    ForEach(ResultTab.allCases) { tab in Text(tab.rawValue).tag(tab) }
-                }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier(AccessibilityIdentifier.analysisResultPicker.rawValue)
-                resultView(result: result).id(appState.selectedAnalysisID)
-            } else {
-                ContentUnavailableView("No analysis results", systemImage: "doc.text.magnifyingglass", description: Text("Choose an authorized capture. Analysis uses recorded metadata and captured hostname evidence. Current reverse DNS is a separate action."))
-            }
         }
-        .padding(28)
-        .navigationTitle("Analysis")
     }
 
     private var captureQueue: some View {

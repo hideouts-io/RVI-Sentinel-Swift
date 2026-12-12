@@ -86,10 +86,10 @@ struct PacketBrowserView: View {
                         if loadingCapturedNames { ProgressView("Loading captured-name evidence…").controlSize(.small) }
                         PacketInspectorView(packet: packet, artifact: result.artifact, supportedFields: supportedFields, capturedNames: capturedNamesPacketID == packet.id ? selectedCapturedNames : [], returnToSession: focusedIDs == nil ? nil : { returnToSession() })
                             .id(packet.id)
-                    }.frame(minWidth: 330, idealWidth: 400, maxWidth: 540)
+                    }.frame(minWidth: 300, idealWidth: 400, maxWidth: 540)
                 } else if let session = selectedSession, mode == .sessions {
                     PacketSessionInspectorView(session: session, origin: result.artifact.source, showPackets: { focus(session) })
-                        .frame(minWidth: 300, idealWidth: 350, maxWidth: 480)
+                        .frame(minWidth: 280, idealWidth: 350, maxWidth: 480)
                 }
             }
             if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
@@ -130,19 +130,19 @@ struct PacketBrowserView: View {
     private var packetTable: some View {
         Table(rows, selection: $selectedPacketID) {
             TableColumn("Frame") { Text(String($0.id.frameNumber)).monospacedDigit() }.width(55)
-            TableColumn("Capture epoch") { Text($0.timestamp.originalText).font(.caption.monospaced()).textSelection(.enabled) }.width(min: 170, ideal: 190)
-            TableColumn("Protocol") { Text($0.protocolStack.last?.uppercased() ?? "Unknown") }.width(85)
-            TableColumn("Recorded process") { Text(packetProcessLabel($0.process)).font(.caption) }.width(min: 130, ideal: 160)
-            TableColumn("Source → destination") { Text("\(packetEndpointLabel(address: $0.sourceAddress, port: $0.sourcePort)) → \(packetEndpointLabel(address: $0.destinationAddress, port: $0.destinationPort))").font(.caption.monospaced()) }.width(min: 180, ideal: 290)
+            TableColumn("Capture epoch") { Text($0.timestamp.originalText).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).textSelection(.enabled) }.width(min: 110, ideal: 170, max: 190)
+            TableColumn("Protocol") { Text($0.protocolStack.last?.uppercased() ?? "Unknown") }.width(70)
+            TableColumn("Recorded process") { Text(packetProcessLabel($0.process)).font(.caption).lineLimit(1).truncationMode(.middle) }.width(min: 80, ideal: 135, max: 165)
+            TableColumn("Source → destination") { Text("\(packetEndpointLabel(address: $0.sourceAddress, port: $0.sourcePort)) → \(packetEndpointLabel(address: $0.destinationAddress, port: $0.destinationPort))").font(.caption.monospaced()).lineLimit(1).truncationMode(.middle) }.width(min: 130, ideal: 210, max: 300)
         }.accessibilityIdentifier("analysis.packet.table")
     }
 
     private var sessionTable: some View {
         Table(sessions, selection: $selectedSessionID) {
-            TableColumn("Stream") { Text("\($0.transport.rawValue) \($0.stream)") }.width(90)
-            TableColumn("Endpoints") { Text("\(packetEndpointLabel(address: $0.firstEndpoint.address, port: $0.firstEndpoint.port)) ↔ \(packetEndpointLabel(address: $0.secondEndpoint.address, port: $0.secondEndpoint.port))").font(.caption.monospaced()) }.width(min: 210, ideal: 320)
-            TableColumn("Packets") { Text($0.packetCount.formatted()).monospacedDigit() }.width(70)
-            TableColumn("Recorded process") { Text(packetProcessLabel($0.process)).font(.caption) }.width(min: 140, ideal: 180)
+            TableColumn("Stream") { Text("\($0.transport.rawValue) \($0.stream)") }.width(80)
+            TableColumn("Endpoints") { Text("\(packetEndpointLabel(address: $0.firstEndpoint.address, port: $0.firstEndpoint.port)) ↔ \(packetEndpointLabel(address: $0.secondEndpoint.address, port: $0.secondEndpoint.port))").font(.caption.monospaced()).lineLimit(1).truncationMode(.middle) }.width(min: 150, ideal: 230, max: 300)
+            TableColumn("Packets") { Text($0.packetCount.formatted()).monospacedDigit() }.width(65)
+            TableColumn("Recorded process") { Text(packetProcessLabel($0.process)).font(.caption).lineLimit(1).truncationMode(.middle) }.width(min: 95, ideal: 125, max: 160)
         }.accessibilityIdentifier("analysis.session.table")
     }
 
