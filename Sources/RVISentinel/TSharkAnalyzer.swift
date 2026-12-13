@@ -191,7 +191,7 @@ actor TSharkAnalyzer {
             fileOffset = offset
             processes = try storedAppleProcesses(database: writer.database, fileOffset: offset)
         } else { processes = nil; fileOffset = nil }
-        let packet = try applyingApplePCAPNGProcesses(packet: decoded, processes: processes)
+        let packet = try hasPCAPNGMetadata ? applyingApplePCAPNGProcesses(packet: decoded, processes: processes) : decoded
         try writer.consume(packet: packet)
         if processes != nil, let fileOffset {
             try writer.database.execute("UPDATE apple_processes SET matched=1 WHERE file_offset=?", values: [.integer(fileOffset)])

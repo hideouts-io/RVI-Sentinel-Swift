@@ -279,16 +279,18 @@ func applyingApplePCAPNGProcesses(packet: DecodedPacket, metadata: ApplePCAPNGMe
     return try applyingApplePCAPNGProcesses(packet: packet, processes: metadata.processes[frame])
 }
 
-/// Merges one streamed frame's original facts, rejecting decoder disagreement.
+/// Merges one streamed frame's original facts, rejecting decoder values absent from the source.
 /// A valid positive frame number is required even when no process facts were recorded.
 func applyingApplePCAPNGProcesses(packet: DecodedPacket, processes: ApplePCAPNGFrameProcesses?) throws -> DecodedPacket {
     let frame = try applePCAPNGFrameNumber(packet: packet)
-    guard let process = processes else { return packet }
-    let facts: [(TSharkField, String?)] = [(.darwinProcessID, process.primary.map { String($0.pid) }), (.darwinProcessName, process.primary?.name), (.darwinEffectiveProcessID, process.effective.map { String($0.pid) }), (.darwinEffectiveProcessName, process.effective?.name)]
+    let facts: [(TSharkField, String?)] = [(.darwinProcessID, processes?.primary.map { String($0.pid) }), (.darwinProcessName, processes?.primary?.name), (.darwinEffectiveProcessID, processes?.effective.map { String($0.pid) }), (.darwinEffectiveProcessName, processes?.effective?.name)]
     var values = packet.values
     for (field, original) in facts {
-        guard let original else { continue }
         let observed = packet.all(field)
+        guard let original else {
+            guard observed.isEmpty else { throw ApplePCAPNGMetadataError.decoderConflict(frame: frame, field: field) }
+            continue
+        }
         guard observed.allSatisfy({ $0 == original }) else { throw ApplePCAPNGMetadataError.decoderConflict(frame: frame, field: field) }
         values[field] = observed.isEmpty ? [original] : observed
     }

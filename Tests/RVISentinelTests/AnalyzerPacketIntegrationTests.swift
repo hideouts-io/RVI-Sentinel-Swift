@@ -131,6 +131,35 @@ final class AnalyzerPacketIntegrationTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: capture), bytes)
     }
 
+    func testRealDecoderNeverAcceptsAnUnreferencedPrimaryProcess() async throws {
+        _ = try XCTUnwrap(resolveTShark(), "TShark is required for cross-section process integration.")
+        let directory = try createTemporaryTestDirectory()
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        let bytes = try generatedAppleMetadataPacketCapture() + generatedBigEndianEffectiveOnlyMetadataSection()
+        let capture = directory.appendingPathComponent("effective-only-process.pcapng")
+        try bytes.write(to: capture, options: .atomic)
+        let digest = try sha256(url: capture)
+        let original = try XCTUnwrap(readApplePCAPNGMetadata(url: capture, limits: .standard))
+        XCTAssertEqual(original.frameCount, 3)
+        XCTAssertNil(original.processes[3]?.primary)
+        XCTAssertEqual(original.processes[3]?.effective, ApplePCAPNGProcess(pid: 0, name: "fixture-kernel"))
+
+        do {
+            let result = try await TSharkAnalyzer(decoder: BoundedDecoder()).analyze(captureURL: capture, progress: { _ in })
+            let records = try XCTUnwrap(result.packetAnalysis?.records.sorted { $0.id.frameNumber < $1.id.frameNumber })
+            XCTAssertEqual(records.map(\.id.frameNumber), [1, 2, 3])
+            XCTAssertEqual(records[2].process.state, .unknown)
+            XCTAssertEqual(records[2].effectiveProcess.processID, 0)
+            XCTAssertEqual(records[2].effectiveProcess.name, "fixture-kernel")
+        } catch {
+            guard case ApplePCAPNGMetadataError.decoderConflict(frame: 3, field: .darwinProcessID) = error else {
+                return XCTFail("Unexpected effective-only analysis failure: \(error)")
+            }
+        }
+        XCTAssertEqual(try sha256(url: capture), digest)
+        XCTAssertEqual(try Data(contentsOf: capture), bytes)
+    }
+
     func testRealDecoderPreservesExplicitZeroProcessID() async throws {
         _ = try XCTUnwrap(resolveTShark(), "TShark is required for the recorded zero-PID integration case.")
         let directory = try createTemporaryTestDirectory()
@@ -364,6 +393,10 @@ final class AnalyzerPacketIntegrationTests: XCTestCase {
         }
         let packet = DecodedPacket(values: [.frameNumber: [String(UInt64.max)]])
         XCTAssertEqual(try applyingApplePCAPNGProcesses(packet: packet, processes: nil).values, packet.values)
+        let unsupportedProcess = DecodedPacket(values: [.frameNumber: ["1"], .darwinProcessName: ["unreferenced"]])
+        XCTAssertThrowsError(try applyingApplePCAPNGProcesses(packet: unsupportedProcess, processes: nil)) { error in
+            guard case ApplePCAPNGMetadataError.decoderConflict(frame: 1, field: .darwinProcessName) = error else { return XCTFail("Unreferenced decoder process was accepted: \(error)") }
+        }
         let merged = try applyingApplePCAPNGProcesses(packet: packet, processes: processes)
         XCTAssertEqual(merged.all(.darwinProcessID), ["343"])
         XCTAssertEqual(merged.all(.darwinEffectiveProcessID), ["0"])
@@ -371,6 +404,10 @@ final class AnalyzerPacketIntegrationTests: XCTestCase {
         conflicting[.darwinEffectiveProcessName] = ["fixture-other"]
         XCTAssertThrowsError(try applyingApplePCAPNGProcesses(packet: DecodedPacket(values: conflicting), processes: processes)) { error in
             guard case ApplePCAPNGMetadataError.decoderConflict(frame: UInt64.max, field: .darwinEffectiveProcessName) = error else { return XCTFail("Effective process disagreement was hidden: \(error)") }
+        }
+        let primaryOnly = ApplePCAPNGFrameProcesses(primary: processes.primary, effective: nil)
+        XCTAssertThrowsError(try applyingApplePCAPNGProcesses(packet: DecodedPacket(values: conflicting), processes: primaryOnly)) { error in
+            guard case ApplePCAPNGMetadataError.decoderConflict(frame: UInt64.max, field: .darwinEffectiveProcessName) = error else { return XCTFail("Unreferenced effective process was accepted: \(error)") }
         }
     }
 
@@ -530,5 +567,17 @@ private func generatedBigEndianProcessMetadataSection() -> Data {
     let packet = generatedLoopbackUDPPacket()
     let fixed = metadataBigEndian(UInt32(0)) + metadataBigEndian(UInt32(0)) + metadataBigEndian(UInt32(1)) + metadataBigEndian(UInt32(packet.count)) + metadataBigEndian(UInt32(packet.count))
     let options = metadataBigEndianOption(code: 0x8001, value: metadataLittleEndian(UInt32(0))) + metadataBigEndianOption(code: 0x8003, value: metadataLittleEndian(UInt32(1))) + end
+    return section + interface + primary + effective + metadataBigEndianBlock(type: 6, body: fixed + packet + options)
+}
+
+private func generatedBigEndianEffectiveOnlyMetadataSection() -> Data {
+    let end = metadataBigEndianOption(code: 0, value: Data())
+    let section = metadataBigEndianBlock(type: 0x0a0d0d0a, body: metadataBigEndian(UInt32(0x1a2b3c4d)) + metadataBigEndian(UInt16(1)) + metadataBigEndian(UInt16(0)) + metadataBigEndian(UInt64.max))
+    let interface = metadataBigEndianBlock(type: 1, body: metadataBigEndian(UInt16(101)) + metadataBigEndian(UInt16(0)) + metadataBigEndian(UInt32(65_535)) + end)
+    let primary = metadataBigEndianBlock(type: 0x80000001, body: metadataLittleEndian(UInt32(343)) + metadataBigEndianOption(code: 2, value: Data("fixture-main".utf8)) + end)
+    let effective = metadataBigEndianBlock(type: 0x80000001, body: metadataLittleEndian(UInt32(0)) + metadataBigEndianOption(code: 2, value: Data("fixture-kernel".utf8)) + end)
+    let packet = generatedLoopbackUDPPacket()
+    let fixed = metadataBigEndian(UInt32(0)) + metadataBigEndian(UInt32(0)) + metadataBigEndian(UInt32(1)) + metadataBigEndian(UInt32(packet.count)) + metadataBigEndian(UInt32(packet.count))
+    let options = metadataBigEndianOption(code: 0x8003, value: metadataLittleEndian(UInt32(1))) + end
     return section + interface + primary + effective + metadataBigEndianBlock(type: 6, body: fixed + packet + options)
 }
