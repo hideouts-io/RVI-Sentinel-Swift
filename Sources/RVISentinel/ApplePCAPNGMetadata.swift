@@ -37,7 +37,7 @@ enum ApplePCAPNGMetadataError: LocalizedError {
         switch self {
         case let .malformed(offset, reason): "Invalid PCAPNG metadata at byte \(offset): \(reason). Reimport a complete saved capture."
         case let .limit(reason): "PCAPNG metadata exceeded its limit: \(reason). Choose a smaller saved capture."
-        case let .decoderConflict(frame, field): "TShark's \(field.rawValue) disagrees with the original PCAPNG process option in frame \(frame). Check the decoder version before using this capture."
+        case let .decoderConflict(frame, field): "TShark's \(field.rawValue) conflicts with the original PCAPNG process metadata for frame \(frame). Check the decoder version before using this capture."
         case .operationTimedOut: "A PCAPNG metadata file operation timed out. Check the capture's storage and retry the read."
         }
     }
