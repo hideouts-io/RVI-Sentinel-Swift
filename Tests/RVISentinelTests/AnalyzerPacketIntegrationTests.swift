@@ -101,7 +101,7 @@ final class AnalyzerPacketIntegrationTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: capture), bytes)
     }
 
-    func testRealDecoderNeverAcceptsCrossSectionProcessContamination() async throws {
+    func testRealDecoderUsesOriginalProcessOptionsAcrossSections() async throws {
         _ = try XCTUnwrap(resolveTShark(), "TShark is required for cross-section process integration.")
         let directory = try createTemporaryTestDirectory()
         addTeardownBlock { try FileManager.default.removeItem(at: directory) }
@@ -114,48 +114,43 @@ final class AnalyzerPacketIntegrationTests: XCTestCase {
         XCTAssertEqual(original.processes[3]?.primary, ApplePCAPNGProcess(pid: 343, name: "fixture-main"))
         XCTAssertEqual(original.processes[3]?.effective, ApplePCAPNGProcess(pid: 0, name: "fixture-kernel"))
 
-        do {
-            let result = try await TSharkAnalyzer(decoder: BoundedDecoder()).analyze(captureURL: capture, progress: { _ in })
-            let records = try XCTUnwrap(result.packetAnalysis?.records.sorted { $0.id.frameNumber < $1.id.frameNumber })
-            XCTAssertEqual(records.map(\.id.frameNumber), [1, 2, 3])
-            XCTAssertEqual(records[2].process.processID, 343)
-            XCTAssertEqual(records[2].process.name, "fixture-main")
-            XCTAssertEqual(records[2].effectiveProcess.processID, 0)
-            XCTAssertEqual(records[2].effectiveProcess.name, "fixture-kernel")
-        } catch {
-            guard case ApplePCAPNGMetadataError.decoderConflict(frame: 3, field: .darwinProcessName) = error else {
-                return XCTFail("Unexpected cross-section analysis failure: \(error)")
-            }
-        }
+        let result = try await TSharkAnalyzer(decoder: BoundedDecoder()).analyze(captureURL: capture, progress: { _ in })
+        let records = try XCTUnwrap(result.packetAnalysis?.records.sorted { $0.id.frameNumber < $1.id.frameNumber })
+        XCTAssertEqual(records.map(\.id.frameNumber), [1, 2, 3])
+        XCTAssertEqual(records[2].process.processID, 343)
+        XCTAssertEqual(records[2].process.name, "fixture-main")
+        XCTAssertEqual(records[2].effectiveProcess.processID, 0)
+        XCTAssertEqual(records[2].effectiveProcess.name, "fixture-kernel")
         XCTAssertEqual(try sha256(url: capture), digest)
         XCTAssertEqual(try Data(contentsOf: capture), bytes)
     }
 
-    func testRealDecoderNeverAcceptsAnUnreferencedPrimaryProcess() async throws {
+    func testRealDecoderLeavesUnreferencedPrimaryProcessUnknown() async throws {
         _ = try XCTUnwrap(resolveTShark(), "TShark is required for cross-section process integration.")
         let directory = try createTemporaryTestDirectory()
         addTeardownBlock { try FileManager.default.removeItem(at: directory) }
-        let bytes = try generatedAppleMetadataPacketCapture() + generatedBigEndianEffectiveOnlyMetadataSection()
+        let packet = generatedLoopbackUDPPacket()
+        let unlabeledSection = metadataBigEndianBlock(type: 0x0a0d0d0a, body: metadataBigEndian(UInt32(0x1a2b3c4d)) + metadataBigEndian(UInt16(1)) + metadataBigEndian(UInt16(0)) + metadataBigEndian(UInt64.max))
+            + metadataBigEndianBlock(type: 1, body: metadataBigEndian(UInt16(101)) + metadataBigEndian(UInt16(0)) + metadataBigEndian(UInt32(65_535)))
+            + metadataBigEndianBlock(type: 6, body: metadataBigEndian(UInt32(0)) + metadataBigEndian(UInt32(0)) + metadataBigEndian(UInt32(1)) + metadataBigEndian(UInt32(packet.count)) + metadataBigEndian(UInt32(packet.count)) + packet)
+        let bytes = try generatedAppleMetadataPacketCapture() + generatedBigEndianEffectiveOnlyMetadataSection() + unlabeledSection
         let capture = directory.appendingPathComponent("effective-only-process.pcapng")
         try bytes.write(to: capture, options: .atomic)
         let digest = try sha256(url: capture)
         let original = try XCTUnwrap(readApplePCAPNGMetadata(url: capture, limits: .standard))
-        XCTAssertEqual(original.frameCount, 3)
+        XCTAssertEqual(original.frameCount, 4)
         XCTAssertNil(original.processes[3]?.primary)
         XCTAssertEqual(original.processes[3]?.effective, ApplePCAPNGProcess(pid: 0, name: "fixture-kernel"))
+        XCTAssertNil(original.processes[4])
 
-        do {
-            let result = try await TSharkAnalyzer(decoder: BoundedDecoder()).analyze(captureURL: capture, progress: { _ in })
-            let records = try XCTUnwrap(result.packetAnalysis?.records.sorted { $0.id.frameNumber < $1.id.frameNumber })
-            XCTAssertEqual(records.map(\.id.frameNumber), [1, 2, 3])
-            XCTAssertEqual(records[2].process.state, .unknown)
-            XCTAssertEqual(records[2].effectiveProcess.processID, 0)
-            XCTAssertEqual(records[2].effectiveProcess.name, "fixture-kernel")
-        } catch {
-            guard case ApplePCAPNGMetadataError.decoderConflict(frame: 3, field: .darwinProcessID) = error else {
-                return XCTFail("Unexpected effective-only analysis failure: \(error)")
-            }
-        }
+        let result = try await TSharkAnalyzer(decoder: BoundedDecoder()).analyze(captureURL: capture, progress: { _ in })
+        let records = try XCTUnwrap(result.packetAnalysis?.records.sorted { $0.id.frameNumber < $1.id.frameNumber })
+        XCTAssertEqual(records.map(\.id.frameNumber), [1, 2, 3, 4])
+        XCTAssertEqual(records[2].process.state, .unknown)
+        XCTAssertEqual(records[2].effectiveProcess.processID, 0)
+        XCTAssertEqual(records[2].effectiveProcess.name, "fixture-kernel")
+        XCTAssertEqual(records[3].process.state, .unknown)
+        XCTAssertEqual(records[3].effectiveProcess.state, .unknown)
         XCTAssertEqual(try sha256(url: capture), digest)
         XCTAssertEqual(try Data(contentsOf: capture), bytes)
     }
@@ -197,6 +192,38 @@ final class AnalyzerPacketIntegrationTests: XCTestCase {
             XCTAssertEqual(metadata.processes[frame]?.primary, ApplePCAPNGProcess(pid: 343, name: "fixture-main"))
             XCTAssertEqual(metadata.processes[frame]?.effective, ApplePCAPNGProcess(pid: 0, name: "fixture-kernel"))
         }
+        XCTAssertEqual(try Data(contentsOf: capture), bytes)
+    }
+
+    func testOriginalPacketOffsetsIncludeUnlabeledSimplePacketAndPacketBlocks() throws {
+        let directory = try createTemporaryTestDirectory()
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        let packet = generatedLoopbackUDPPacket()
+        let section = metadataLittleEndianBlock(type: 0x0a0d0d0a, body: metadataLittleEndian(UInt32(0x1a2b3c4d)) + metadataLittleEndian(UInt16(1)) + metadataLittleEndian(UInt16(0)) + metadataLittleEndian(UInt64.max))
+        let interface = metadataLittleEndianBlock(type: 1, body: metadataLittleEndian(UInt16(101)) + metadataLittleEndian(UInt16(0)) + metadataLittleEndian(UInt32(65_535)))
+        let journal = metadataLittleEndianBlock(type: 9, body: Data("MESSAGE=generated-integration\n\n".utf8))
+        let simple = metadataLittleEndianBlock(type: 3, body: metadataLittleEndian(UInt32(packet.count)) + packet)
+        let packetBlock = metadataLittleEndianBlock(type: 2, body: metadataLittleEndian(UInt16(0)) + metadataLittleEndian(UInt16(0)) + metadataLittleEndian(UInt32(0)) + metadataLittleEndian(UInt32(2)) + metadataLittleEndian(UInt32(packet.count)) + metadataLittleEndian(UInt32(packet.count)) + packet)
+        let enhanced = metadataLittleEndianBlock(type: 6, body: metadataLittleEndian(UInt32(0)) + metadataLittleEndian(UInt32(0)) + metadataLittleEndian(UInt32(3)) + metadataLittleEndian(UInt32(packet.count)) + metadataLittleEndian(UInt32(packet.count)) + packet)
+        let bytes = section + interface + journal + simple + packetBlock + enhanced
+        let capture = directory.appendingPathComponent("unlabeled-packet-blocks.pcapng")
+        try bytes.write(to: capture, options: .atomic)
+        let original = try XCTUnwrap(readApplePCAPNGMetadata(url: capture, limits: .standard))
+        XCTAssertEqual(original.frameCount, 3)
+        XCTAssertTrue(original.processes.isEmpty)
+        var offsets: [UInt64] = []
+        let count = try streamApplePCAPNGPacketOffsets(url: capture) { offset, processes in
+            XCTAssertNil(processes)
+            offsets.append(offset)
+        }
+        XCTAssertEqual(count, 3)
+        let first = UInt64(section.count + interface.count + journal.count)
+        XCTAssertEqual(offsets, [first, first + UInt64(simple.count), first + UInt64(simple.count + packetBlock.count)])
+        var journalOffsets: [UInt64] = []
+        _ = try streamApplePCAPNGRecordOffsets(url: capture) { record in
+            if case let .journal(offset) = record { journalOffsets.append(offset) }
+        }
+        XCTAssertEqual(journalOffsets, [UInt64(section.count + interface.count)])
         XCTAssertEqual(try Data(contentsOf: capture), bytes)
     }
 
@@ -409,6 +436,28 @@ final class AnalyzerPacketIntegrationTests: XCTestCase {
         XCTAssertThrowsError(try applyingApplePCAPNGProcesses(packet: DecodedPacket(values: conflicting), processes: primaryOnly)) { error in
             guard case ApplePCAPNGMetadataError.decoderConflict(frame: UInt64.max, field: .darwinEffectiveProcessName) = error else { return XCTFail("Unreferenced effective process was accepted: \(error)") }
         }
+    }
+
+    func testOriginalProcessReconciliationDropsStaleDecoderFactsAndPreservesPKTAP() throws {
+        let original = ApplePCAPNGFrameProcesses(primary: nil, effective: ApplePCAPNGProcess(pid: 0, name: "fixture-kernel"))
+        let decoded = DecodedPacket(values: [
+            .frameNumber: ["3"], .darwinProcessID: ["343"], .darwinProcessName: ["stale"],
+            .darwinEffectiveProcessID: ["12"], .darwinEffectiveProcessName: ["stale"],
+            .pktapProcessID: ["99"], .pktapProcessName: ["mac-side"]
+        ])
+        let result = try reconcilingApplePCAPNGProcesses(packet: decoded, processes: original)
+        XCTAssertEqual(result.conflictingFields, [.darwinProcessID, .darwinProcessName, .darwinEffectiveProcessID, .darwinEffectiveProcessName])
+        XCTAssertTrue(result.packet.all(.darwinProcessID).isEmpty)
+        XCTAssertTrue(result.packet.all(.darwinProcessName).isEmpty)
+        XCTAssertEqual(result.packet.all(.darwinEffectiveProcessID), ["0"])
+        XCTAssertEqual(result.packet.all(.darwinEffectiveProcessName), ["fixture-kernel"])
+        XCTAssertEqual(result.packet.all(.pktapProcessID), ["99"])
+        XCTAssertEqual(result.packet.all(.pktapProcessName), ["mac-side"])
+        let journal = try reconcilingApplePCAPNGProcesses(packet: decoded, processes: ApplePCAPNGFrameProcesses(primary: nil, effective: nil))
+        XCTAssertEqual(journal.conflictingFields.count, 4)
+        XCTAssertTrue(journal.packet.all(.darwinProcessID).isEmpty)
+        XCTAssertTrue(journal.packet.all(.darwinEffectiveProcessID).isEmpty)
+        XCTAssertThrowsError(try reconcilingApplePCAPNGProcesses(packet: DecodedPacket(values: [.frameNumber: ["0"]]), processes: original))
     }
 
     func testStreamingApplePCAPNGMetadataSkipsClassicPCAPAndRejectsNonregularFiles() throws {

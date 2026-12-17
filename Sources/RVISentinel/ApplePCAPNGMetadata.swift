@@ -16,6 +16,11 @@ struct ApplePCAPNGMetadata: Sendable {
     let processes: [UInt64: ApplePCAPNGFrameProcesses]
 }
 
+enum ApplePCAPNGRecordOffset {
+    case packet(UInt64, ApplePCAPNGFrameProcesses?)
+    case journal(UInt64)
+}
+
 struct ApplePCAPNGMetadataLimits: Sendable {
     let maximumCaptureBytes: Int64
     let maximumFrames: Int
@@ -57,8 +62,8 @@ func readApplePCAPNGMetadata(url: URL, limits: ApplePCAPNGMetadataLimits) throws
     }
     return try withPCAPNGMetadataInput(url: url, maximumBytes: limits.maximumCaptureBytes, timeout: limits.timeout) { input, database in
         var frames: [UInt64: ApplePCAPNGFrameProcesses] = [:]
-        guard let frameCount = try scanApplePCAPNGMetadata(input: input, database: database, maximumOptionBytes: limits.maximumOptionBytes, limits: limits, consume: { frame, _, processes in
-            frames[frame] = processes
+        guard let frameCount = try scanApplePCAPNGMetadata(input: input, database: database, maximumOptionBytes: limits.maximumOptionBytes, limits: limits, consume: { frame, record in
+            if case let .packet(_, processes) = record, let processes { frames[frame] = processes }
         }) else { return nil }
         return ApplePCAPNGMetadata(frameCount: frameCount, processes: frames)
     }
@@ -71,18 +76,26 @@ func readApplePCAPNGMetadata(url: URL, limits: ApplePCAPNGMetadataLimits) throws
 /// are unrestricted. Consumers must discard partial results if validation or consumption throws.
 func streamApplePCAPNGMetadata(url: URL, consume: (UInt64, ApplePCAPNGFrameProcesses) throws -> Void) throws -> UInt64? {
     try withPCAPNGMetadataInput(url: url, maximumBytes: nil, timeout: .seconds(60)) { input, database in
-        try scanApplePCAPNGMetadata(input: input, database: database, maximumOptionBytes: 131_072, limits: nil) { ordinal, _, processes in
-            try consume(ordinal, processes)
+        try scanApplePCAPNGMetadata(input: input, database: database, maximumOptionBytes: 131_072, limits: nil) { ordinal, record in
+            if case let .packet(_, processes) = record, let processes { try consume(ordinal, processes) }
         }
     }
 }
 
-/// Joins original facts by byte offset, independent of which non-packet blocks a decoder
-/// emits as numbered records. Returns nil for classic PCAP; no decoder numbering is inferred.
-func streamApplePCAPNGProcessOffsets(url: URL, consume: (UInt64, ApplePCAPNGFrameProcesses) throws -> Void) throws -> UInt64? {
+/// Emits every original packet-block offset, including packets without process references.
+/// Non-packet decoder records have no matching offset. Returns nil for classic PCAP.
+func streamApplePCAPNGPacketOffsets(url: URL, consume: (UInt64, ApplePCAPNGFrameProcesses?) throws -> Void) throws -> UInt64? {
+    try streamApplePCAPNGRecordOffsets(url: url) { record in
+        if case let .packet(offset, processes) = record { try consume(offset, processes) }
+    }
+}
+
+/// Emits only source-validated packet and Journal Export Block offsets. Decoder records
+/// at any other offset cannot receive Apple process attribution.
+func streamApplePCAPNGRecordOffsets(url: URL, consume: (ApplePCAPNGRecordOffset) throws -> Void) throws -> UInt64? {
     try withPCAPNGMetadataInput(url: url, maximumBytes: nil, timeout: .seconds(60)) { input, database in
-        try scanApplePCAPNGMetadata(input: input, database: database, maximumOptionBytes: 131_072, limits: nil) { _, offset, processes in
-            try consume(offset, processes)
+        try scanApplePCAPNGMetadata(input: input, database: database, maximumOptionBytes: 131_072, limits: nil) { _, record in
+            try consume(record)
         }
     }
 }
@@ -108,7 +121,7 @@ private func withPCAPNGMetadataInput<Result>(url: URL, maximumBytes: Int64?, tim
     }
 }
 
-private func scanApplePCAPNGMetadata(input: PCAPNGMetadataInput, database: PacketDatabase, maximumOptionBytes: Int, limits: ApplePCAPNGMetadataLimits?, consume: (UInt64, UInt64, ApplePCAPNGFrameProcesses) throws -> Void) throws -> UInt64? {
+private func scanApplePCAPNGMetadata(input: PCAPNGMetadataInput, database: PacketDatabase, maximumOptionBytes: Int, limits: ApplePCAPNGMetadataLimits?, consume: (UInt64, ApplePCAPNGRecordOffset) throws -> Void) throws -> UInt64? {
     let deadline = limits.map { ContinuousClock().now + $0.timeout }
     let magic = try input.read(count: 4)
     guard magic == Data([0x0a, 0x0d, 0x0d, 0x0a]) else { return nil }
@@ -150,6 +163,7 @@ private func scanApplePCAPNGMetadata(input: PCAPNGMetadataInput, database: Packe
             let end = offset + length
             if !section, let sectionEnd, end > sectionEnd { throw malformedPCAPNG(offset, "block extends beyond its declared section") }
             var frameProcesses: ApplePCAPNGFrameProcesses?
+            var packetBlock = false
             switch type {
             case 0x0a0d0d0a:
                 guard length >= 28 else { throw malformedPCAPNG(offset, "section header is too short") }
@@ -186,6 +200,7 @@ private func scanApplePCAPNGMetadata(input: PCAPNGMetadataInput, database: Packe
                 processCount += 1
                 if limits != nil { retainedBytes += 64 + (name?.utf8.count ?? 0) }
             case 2, 6:
+                packetBlock = true
                 guard length >= 32 else { throw malformedPCAPNG(offset, "packet block is too short") }
                 let fixed = try input.read(count: 20)
                 let interface = type == 6 ? pcapngUInt32(fixed, at: 0, order: byteOrder) : UInt32(pcapngUInt16(fixed, at: 0, order: byteOrder))
@@ -208,6 +223,7 @@ private func scanApplePCAPNGMetadata(input: PCAPNGMetadataInput, database: Packe
                     }
                 }
             case 3:
+                packetBlock = true
                 guard length >= 16, interfaceCount > 0 else { throw malformedPCAPNG(offset, "simple packet has no interface or is too short") }
                 let snapLength = UInt32(try database.integer("SELECT snap_length FROM metadata_interfaces WHERE id=0", values: []))
                 let wire = pcapngUInt32(try input.read(count: 4), at: 0, order: byteOrder)
@@ -215,6 +231,8 @@ private func scanApplePCAPNGMetadata(input: PCAPNGMetadataInput, database: Packe
                 guard (UInt64(captured) + 3) & ~UInt64(3) == end - 4 - input.position else { throw malformedPCAPNG(offset, "simple packet payload length does not match its interface") }
                 try input.seek(to: end - 4)
                 frameCount += 1
+            case 9:
+                try input.seek(to: end - 4)
             default: try input.seek(to: end - 4)
             }
             if let limits {
@@ -222,8 +240,11 @@ private func scanApplePCAPNGMetadata(input: PCAPNGMetadataInput, database: Packe
             }
             let trailer = pcapngUInt32(try input.read(count: 4), at: 0, order: byteOrder)
             guard UInt64(trailer) == length, input.position == end else { throw malformedPCAPNG(offset, "block trailer length differs from its header") }
-            if let frameProcesses {
-                try consume(frameCount, offset, frameProcesses)
+            if packetBlock {
+                try consume(frameCount, .packet(offset, frameProcesses))
+                try Task.checkCancellation()
+            } else if type == 9 {
+                try consume(frameCount, .journal(offset))
                 try Task.checkCancellation()
             }
         }
@@ -295,6 +316,34 @@ func applyingApplePCAPNGProcesses(packet: DecodedPacket, processes: ApplePCAPNGF
         values[field] = observed.isEmpty ? [original] : observed
     }
     return DecodedPacket(values: values)
+}
+
+struct ApplePCAPNGProcessReconciliation {
+    let packet: DecodedPacket
+    let conflictingFields: [TSharkField]
+}
+
+/// Uses validated original packet options as the authority for Apple process labels.
+/// Decoder disagreements are returned for coverage reporting; PKTAP fields are untouched.
+func reconcilingApplePCAPNGProcesses(packet: DecodedPacket, processes: ApplePCAPNGFrameProcesses) throws -> ApplePCAPNGProcessReconciliation {
+    _ = try applePCAPNGFrameNumber(packet: packet)
+    let facts: [(TSharkField, String?)] = [
+        (.darwinProcessID, processes.primary.map { String($0.pid) }),
+        (.darwinProcessName, processes.primary?.name),
+        (.darwinEffectiveProcessID, processes.effective.map { String($0.pid) }),
+        (.darwinEffectiveProcessName, processes.effective?.name)
+    ]
+    var values = packet.values
+    var conflicts: [TSharkField] = []
+    for (field, original) in facts {
+        let observed = packet.all(field)
+        if !observed.isEmpty, observed.contains(where: { $0 != original }) {
+            conflicts.append(field)
+        }
+        values.removeValue(forKey: field)
+        if let original { values[field] = [original] }
+    }
+    return ApplePCAPNGProcessReconciliation(packet: DecodedPacket(values: values), conflictingFields: conflicts)
 }
 
 private func applePCAPNGFrameNumber(packet: DecodedPacket) throws -> UInt64 {

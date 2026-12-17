@@ -12,6 +12,8 @@ actor TSharkAnalyzer {
     private var hasPCAPNGMetadata = false
     private var dnsLookupDatabase: PacketDatabase?
     private var hasDNS = false
+    private var processConflictRecords = 0
+    private var processConflictSamples: [String] = []
 
     init(decoder: BoundedDecoder) {
         self.decoder = decoder
@@ -37,6 +39,8 @@ actor TSharkAnalyzer {
         cancellationRequested = false
         summaryAccumulator = AnalysisAccumulator()
         hasDNS = false
+        processConflictRecords = 0
+        processConflictSamples = []
         defer {
             isAnalyzing = false
             packetWriter = nil
@@ -74,7 +78,7 @@ actor TSharkAnalyzer {
             limitations: [
                 "Unsupported decoder fields are distinct from fields not present in the capture.",
                 "Process and effective-process labels are source capture metadata, not independently verified device process identity.",
-                "Apple legacy PCAPNG process options are read from the original container independently of TShark field population and compared with decoder facts when present.",
+                "Apple legacy PCAPNG process options and Journal Export Block identities are read from the original container independently of TShark; conflicting decoder process fields are discarded and reported separately.",
                 "Imported capture origin is unknown unless the user declares RVI provenance; metadata alone does not establish device origin.",
                 "Capture-reported interface labels and direction do not establish complete iOS interface coverage.",
                 "Encrypted payloads and names remain unavailable unless separately and legitimately decrypted.",
@@ -95,13 +99,19 @@ actor TSharkAnalyzer {
         let originalMetadataTask = Task.detached(priority: .userInitiated) {
             try withPacketDatabase(files: files, access: .write) { database in
                 try database.execute("BEGIN", values: [])
-                let count = try streamApplePCAPNGProcessOffsets(url: captureURL) { offset, processes in
-                    try database.execute("INSERT INTO apple_processes(file_offset,primary_pid,primary_name,effective_pid,effective_name,matched) VALUES(?,?,?,?,?,0)", values: [
-                        .integer(try packetStorageInteger(offset)), processes.primary.map { .integer(Int64($0.pid)) } ?? .null,
-                        processes.primary?.name.map(PacketSQLValue.text) ?? .null,
-                        processes.effective.map { .integer(Int64($0.pid)) } ?? .null,
-                        processes.effective?.name.map(PacketSQLValue.text) ?? .null
-                    ])
+                try database.execute("CREATE TABLE apple_journal_offsets(file_offset INTEGER PRIMARY KEY,matched INTEGER NOT NULL)", values: [])
+                let count = try streamApplePCAPNGRecordOffsets(url: captureURL) { record in
+                    switch record {
+                    case let .packet(offset, processes):
+                        try database.execute("INSERT INTO apple_processes(file_offset,primary_pid,primary_name,effective_pid,effective_name,matched) VALUES(?,?,?,?,?,0)", values: [
+                            .integer(try packetStorageInteger(offset)), processes?.primary.map { .integer(Int64($0.pid)) } ?? .null,
+                            processes?.primary?.name.map(PacketSQLValue.text) ?? .null,
+                            processes?.effective.map { .integer(Int64($0.pid)) } ?? .null,
+                            processes?.effective?.name.map(PacketSQLValue.text) ?? .null
+                        ])
+                    case let .journal(offset):
+                        try database.execute("INSERT INTO apple_journal_offsets(file_offset,matched) VALUES(?,0)", values: [.integer(try packetStorageInteger(offset))])
+                    }
                 }
                 try database.execute("COMMIT", values: [])
                 return count
@@ -130,7 +140,7 @@ actor TSharkAnalyzer {
             throw NativeAnalysisError.invalidCapture("TShark decoded zero packets. The file may be empty, truncated, or unsupported.")
         }
         guard try writer.database.integer("SELECT COUNT(*) FROM apple_processes WHERE matched=0", values: []) == 0 else {
-            throw NativeAnalysisError.invalidCapture("TShark omitted an original PCAPNG packet with process metadata. Check the decoder version and reimport the complete capture.")
+            throw NativeAnalysisError.invalidCapture("TShark omitted an original PCAPNG packet. Check the decoder version and reimport the complete capture.")
         }
         progress(AnalysisProgress(decodedPackets: summaryAccumulator.packetCount, status: "Indexing packet sessions and verifying the original capture."))
         let packets = try writer.finish()
@@ -170,7 +180,12 @@ actor TSharkAnalyzer {
         guard hashBefore == hashAfter else {
             throw NativeAnalysisError.invalidCapture("The original capture changed during analysis. Reopen a stable saved file before inspecting its packets.")
         }
-        let result = summaryAccumulator.result(captureURL: captureURL, hash: hashAfter, coverage: coverage)
+        var limitations = coverage.limitations
+        if processConflictRecords > 0 {
+            limitations.append("TShark Apple process metadata disagreed with original PCAPNG evidence on \(processConflictRecords) decoder record(s). Original packet options or verified journal-block identity were used. First disagreements: \(processConflictSamples.joined(separator: "; ")).")
+        }
+        let finalCoverage = AnalysisCoverage(tsharkVersion: coverage.tsharkVersion, supportedFields: coverage.supportedFields, unsupportedFields: coverage.unsupportedFields, activeResolutionEnabled: coverage.activeResolutionEnabled, limitations: limitations)
+        let result = summaryAccumulator.result(captureURL: captureURL, hash: hashAfter, coverage: finalCoverage)
         progress(AnalysisProgress(decodedPackets: summaryAccumulator.packetCount, status: "Analysis complete. Original capture verified; no active DNS lookup performed."))
         return NativeAnalysisResult(summary: result.summary, endpoints: result.endpoints, hostnames: result.hostnames, protocols: result.protocols, protocolDetails: result.protocolDetails, ports: result.ports, coverage: result.coverage, packetAnalysis: packets, capturedHostnameAssociations: associations)
     }
@@ -182,22 +197,62 @@ actor TSharkAnalyzer {
         guard let writer = packetWriter else { throw PacketStorageError.unavailable }
         let processes: ApplePCAPNGFrameProcesses?
         let fileOffset: Int64?
+        var isJournal = false
         if hasPCAPNGMetadata {
             let offsets = decoded.all(.frameFileOffset)
             guard offsets.count == 1, let text = offsets.first, !text.isEmpty, text.utf8.count <= 19,
                   text.utf8.allSatisfy({ (48...57).contains($0) }), let offset = Int64(text) else {
-                throw NativeAnalysisError.malformedRow("PCAPNG process attribution requires one nonnegative original file offset per decoder record.")
+                throw NativeAnalysisError.malformedRow("PCAPNG decoder records require one nonnegative original file offset.")
             }
             fileOffset = offset
             processes = try storedAppleProcesses(database: writer.database, fileOffset: offset)
+            if processes == nil {
+                guard try writer.database.integer("SELECT COUNT(*) FROM apple_journal_offsets WHERE file_offset=?", values: [.integer(offset)]) == 1 else {
+                    throw NativeAnalysisError.invalidCapture("TShark emitted a decoder record at an offset that is not an original PCAPNG packet or journal block. Check the decoder version and reimport the complete capture.")
+                }
+                isJournal = true
+            }
         } else { processes = nil; fileOffset = nil }
-        let packet = try hasPCAPNGMetadata ? applyingApplePCAPNGProcesses(packet: decoded, processes: processes) : decoded
+        if let fileOffset {
+            let matched = try isJournal
+                ? writer.database.integer("SELECT matched FROM apple_journal_offsets WHERE file_offset=?", values: [.integer(fileOffset)])
+                : writer.database.integer("SELECT matched FROM apple_processes WHERE file_offset=?", values: [.integer(fileOffset)])
+            guard matched == 0 else {
+                throw NativeAnalysisError.invalidCapture("TShark decoded an original PCAPNG record offset more than once. Check the decoder version and reimport the complete capture.")
+            }
+        }
+        let reconciliation: ApplePCAPNGProcessReconciliation?
+        let packet: DecodedPacket
+        if let processes {
+            let reconciled = try reconcilingApplePCAPNGProcesses(packet: decoded, processes: processes)
+            reconciliation = reconciled
+            packet = reconciled.packet
+        } else if isJournal {
+            let reconciled = try reconcilingApplePCAPNGProcesses(packet: decoded, processes: ApplePCAPNGFrameProcesses(primary: nil, effective: nil))
+            reconciliation = reconciled
+            packet = reconciled.packet
+        } else {
+            reconciliation = nil
+            packet = decoded
+        }
         try writer.consume(packet: packet)
-        if processes != nil, let fileOffset {
-            try writer.database.execute("UPDATE apple_processes SET matched=1 WHERE file_offset=?", values: [.integer(fileOffset)])
+        if let fileOffset {
+            if isJournal {
+                try writer.database.execute("UPDATE apple_journal_offsets SET matched=1 WHERE file_offset=?", values: [.integer(fileOffset)])
+            } else {
+                try writer.database.execute("UPDATE apple_processes SET matched=1 WHERE file_offset=?", values: [.integer(fileOffset)])
+            }
         }
         if decoded.first(.frameProtocols)?.split(separator: ":").contains(where: { ["dns", "mdns", "llmnr"].contains($0) }) == true { hasDNS = true }
         try summaryAccumulator.consume(packet: packet)
+        if let reconciliation, !reconciliation.conflictingFields.isEmpty {
+            processConflictRecords += 1
+            if processConflictSamples.count < 8 {
+                let frame = packet.first(.frameNumber) ?? "unknown"
+                let fields = reconciliation.conflictingFields.map(\.rawValue).joined(separator: ", ")
+                processConflictSamples.append("frame \(frame): \(fields)")
+            }
+        }
         if summaryAccumulator.packetCount.isMultiple(of: 5_000) {
             progress(AnalysisProgress(decodedPackets: summaryAccumulator.packetCount, status: "Decoded \(summaryAccumulator.packetCount.formatted()) packets locally."))
         }
