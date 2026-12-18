@@ -51,6 +51,54 @@ final class PacketFoundationTests: XCTestCase {
         XCTAssertEqual(agreeing.direction.direction, .outbound)
     }
 
+    func testDeviceRVIIgnoresPKTAPProcessAttributionWhileUnknownOriginRetainsIt() throws {
+        var values = foundationPacketValues(frame: 1, timestamp: "1.0")
+        values[.pktapProcessID] = ["987"]
+        values[.pktapProcessName] = ["mac-helper"]
+        values[.pktapEffectiveProcessID] = ["988"]
+        values[.pktapEffectiveProcessName] = ["mac-effective"]
+        let packet = DecodedPacket(values: values)
+
+        for source in [PacketSourceProvenance.liveDeviceRVI, .userDeclaredRVI] {
+            let record = try decodePacketRecord(packet: packet, artifact: foundationArtifact(source: source, hashDigit: "b"))
+            XCTAssertEqual(record.process.state, .unknown)
+            XCTAssertEqual(record.effectiveProcess.state, .unknown)
+            XCTAssertTrue(record.process.labels.isEmpty)
+            XCTAssertTrue(record.effectiveProcess.labels.isEmpty)
+            XCTAssertNil(record.process.name)
+            XCTAssertNil(record.effectiveProcess.processID)
+            XCTAssertFalse(packetSearchValues(record).contains("mac-helper"))
+            XCTAssertFalse(packetSearchValues(record).contains("mac-effective"))
+            XCTAssertEqual(packetSessionKey(record: record, source: source)?.process.state, .unknown)
+            XCTAssertEqual(packet.all(.pktapProcessName), ["mac-helper"])
+            XCTAssertEqual(packet.all(.pktapEffectiveProcessName), ["mac-effective"])
+        }
+
+        let unknown = try decodePacketRecord(packet: packet, artifact: foundationArtifact(source: .unknown, hashDigit: "c"))
+        XCTAssertEqual(unknown.process.name, "mac-helper")
+        XCTAssertEqual(unknown.process.processID, 987)
+        XCTAssertEqual(unknown.process.labels.first?.source, .pktapHeader)
+        XCTAssertEqual(unknown.effectiveProcess.name, "mac-effective")
+        XCTAssertEqual(unknown.effectiveProcess.processID, 988)
+        XCTAssertEqual(unknown.effectiveProcess.labels.first?.source, .pktapHeader)
+
+        values[.darwinProcessID] = ["343"]
+        values[.darwinProcessName] = ["maild"]
+        values[.darwinEffectiveProcessID] = ["0"]
+        values[.darwinEffectiveProcessName] = ["launchd"]
+        for source in [PacketSourceProvenance.liveDeviceRVI, .userDeclaredRVI] {
+            let record = try decodePacketRecord(packet: DecodedPacket(values: values), artifact: foundationArtifact(source: source, hashDigit: "d"))
+            XCTAssertEqual(record.process.name, "maild")
+            XCTAssertEqual(record.process.processID, 343)
+            XCTAssertEqual(record.effectiveProcess.name, "launchd")
+            XCTAssertEqual(record.effectiveProcess.processID, 0)
+            XCTAssertEqual(record.process.labels.map(\.source), [.applePCAPNG])
+            XCTAssertEqual(record.effectiveProcess.labels.map(\.source), [.applePCAPNG])
+            XCTAssertFalse(record.diagnostics.contains(.processMetadataConflict))
+            XCTAssertFalse(record.diagnostics.contains(.effectiveProcessMetadataConflict))
+        }
+    }
+
     func testMetadataFreePacketsAndDirectNamesRemainExplicit() throws {
         var values = foundationPacketValues(frame: 1, timestamp: "1")
         values[.frameInterfaceName] = nil

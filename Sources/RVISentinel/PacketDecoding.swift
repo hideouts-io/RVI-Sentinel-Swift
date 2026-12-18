@@ -68,8 +68,14 @@ func decodePacketRecord(packet: DecodedPacket, artifact: PacketCaptureArtifact) 
     let destinationPortValue = transport == .tcp ? tcpDestinations.first : (transport == .udp ? udpDestinations.first : nil)
     let stream = transport == .tcp ? tcpStreams.first : (transport == .udp ? udpStreams.first : nil)
     let tcp = try decodeTCPMetadata(packet: packet, transport: transport)
-    let process = try decodeProcessMetadata(packet: packet, fields: [(.applePCAPNG, .darwinProcessID, .darwinProcessName), (.pktapHeader, .pktapProcessID, .pktapProcessName)])
-    let effectiveProcess = try decodeProcessMetadata(packet: packet, fields: [(.applePCAPNG, .darwinEffectiveProcessID, .darwinEffectiveProcessName), (.pktapHeader, .pktapEffectiveProcessID, .pktapEffectiveProcessName)])
+    var processFields: [(PacketMetadataSource, TSharkField, TSharkField)] = [(.applePCAPNG, .darwinProcessID, .darwinProcessName)]
+    var effectiveProcessFields: [(PacketMetadataSource, TSharkField, TSharkField)] = [(.applePCAPNG, .darwinEffectiveProcessID, .darwinEffectiveProcessName)]
+    if artifact.source == .unknown {
+        processFields.append((.pktapHeader, .pktapProcessID, .pktapProcessName))
+        effectiveProcessFields.append((.pktapHeader, .pktapEffectiveProcessID, .pktapEffectiveProcessName))
+    }
+    let process = try decodeProcessMetadata(packet: packet, fields: processFields)
+    let effectiveProcess = try decodeProcessMetadata(packet: packet, fields: effectiveProcessFields)
     let interface = try decodeInterfaceMetadata(packet: packet)
     let direction = try decodeDirectionMetadata(packet: packet)
     var diagnostics: [PacketDiagnostic] = []
