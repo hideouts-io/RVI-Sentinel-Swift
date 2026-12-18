@@ -58,7 +58,7 @@ struct PacketInspectorView: View {
                 inspectorValue("Record", String(packet.id.frameNumber), "analysis.packet.record")
                 inspectorValue("Source endpoint", inspectorEndpoint(packet.sourceAddress, packet.sourcePort), "analysis.packet.source")
                 inspectorValue("Destination endpoint", inspectorEndpoint(packet.destinationAddress, packet.destinationPort), "analysis.packet.destination")
-                inspectorValue("Protocol stack", packet.protocolStack.joined(separator: " → "), "analysis.packet.protocol-stack")
+                inspectorValue("Protocol stack", packet.protocolStack.isEmpty ? "Unknown" : packet.protocolStack.joined(separator: " → "), "analysis.packet.protocol-stack")
                 inspectorValue("Wire length", "\(packet.wireLength) bytes", "analysis.packet.wire-length")
                 inspectorValue("Captured length", optionalField(packet.capturedLength.map { "\($0) bytes" }, .frameCapturedLength), "analysis.packet.captured-length")
                 if packet.protocolStack.contains("tcp") {

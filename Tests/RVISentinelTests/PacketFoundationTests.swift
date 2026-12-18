@@ -36,8 +36,8 @@ final class PacketFoundationTests: XCTestCase {
         XCTAssertEqual(record.process.state, .conflict)
         XCTAssertNil(record.process.name)
         XCTAssertEqual(Set(record.process.labels.map(\.source)), [.applePCAPNG, .pktapHeader])
-        XCTAssertEqual(record.effectiveProcess.state, .unknown)
-        XCTAssertNil(record.effectiveProcess.processID)
+        XCTAssertEqual(record.effectiveProcess.state, .recorded)
+        XCTAssertEqual(record.effectiveProcess.processID, 0)
         XCTAssertEqual(record.direction.state, .conflict)
         XCTAssertTrue(record.diagnostics.contains(.processMetadataConflict))
         XCTAssertNil(packetSessionKey(record: record, source: artifact.source))
@@ -49,6 +49,54 @@ final class PacketFoundationTests: XCTestCase {
         XCTAssertEqual(agreeing.process.name, "maild")
         XCTAssertEqual(agreeing.process.processID, 343)
         XCTAssertEqual(agreeing.direction.direction, .outbound)
+    }
+
+    func testDeviceRVIIgnoresPKTAPProcessAttributionWhileUnknownOriginRetainsIt() throws {
+        var values = foundationPacketValues(frame: 1, timestamp: "1.0")
+        values[.pktapProcessID] = ["987"]
+        values[.pktapProcessName] = ["mac-helper"]
+        values[.pktapEffectiveProcessID] = ["988"]
+        values[.pktapEffectiveProcessName] = ["mac-effective"]
+        let packet = DecodedPacket(values: values)
+
+        for source in [PacketSourceProvenance.liveDeviceRVI, .userDeclaredRVI] {
+            let record = try decodePacketRecord(packet: packet, artifact: foundationArtifact(source: source, hashDigit: "b"))
+            XCTAssertEqual(record.process.state, .unknown)
+            XCTAssertEqual(record.effectiveProcess.state, .unknown)
+            XCTAssertTrue(record.process.labels.isEmpty)
+            XCTAssertTrue(record.effectiveProcess.labels.isEmpty)
+            XCTAssertNil(record.process.name)
+            XCTAssertNil(record.effectiveProcess.processID)
+            XCTAssertFalse(packetSearchValues(record).contains("mac-helper"))
+            XCTAssertFalse(packetSearchValues(record).contains("mac-effective"))
+            XCTAssertEqual(packetSessionKey(record: record, source: source)?.process.state, .unknown)
+            XCTAssertEqual(packet.all(.pktapProcessName), ["mac-helper"])
+            XCTAssertEqual(packet.all(.pktapEffectiveProcessName), ["mac-effective"])
+        }
+
+        let unknown = try decodePacketRecord(packet: packet, artifact: foundationArtifact(source: .unknown, hashDigit: "c"))
+        XCTAssertEqual(unknown.process.name, "mac-helper")
+        XCTAssertEqual(unknown.process.processID, 987)
+        XCTAssertEqual(unknown.process.labels.first?.source, .pktapHeader)
+        XCTAssertEqual(unknown.effectiveProcess.name, "mac-effective")
+        XCTAssertEqual(unknown.effectiveProcess.processID, 988)
+        XCTAssertEqual(unknown.effectiveProcess.labels.first?.source, .pktapHeader)
+
+        values[.darwinProcessID] = ["343"]
+        values[.darwinProcessName] = ["maild"]
+        values[.darwinEffectiveProcessID] = ["0"]
+        values[.darwinEffectiveProcessName] = ["launchd"]
+        for source in [PacketSourceProvenance.liveDeviceRVI, .userDeclaredRVI] {
+            let record = try decodePacketRecord(packet: DecodedPacket(values: values), artifact: foundationArtifact(source: source, hashDigit: "d"))
+            XCTAssertEqual(record.process.name, "maild")
+            XCTAssertEqual(record.process.processID, 343)
+            XCTAssertEqual(record.effectiveProcess.name, "launchd")
+            XCTAssertEqual(record.effectiveProcess.processID, 0)
+            XCTAssertEqual(record.process.labels.map(\.source), [.applePCAPNG])
+            XCTAssertEqual(record.effectiveProcess.labels.map(\.source), [.applePCAPNG])
+            XCTAssertFalse(record.diagnostics.contains(.processMetadataConflict))
+            XCTAssertFalse(record.diagnostics.contains(.effectiveProcessMetadataConflict))
+        }
     }
 
     func testMetadataFreePacketsAndDirectNamesRemainExplicit() throws {
@@ -91,6 +139,30 @@ final class PacketFoundationTests: XCTestCase {
         XCTAssertNil(ambiguous.sourceAddress)
         XCTAssertNil(packetSessionKey(record: ambiguous, source: artifact.source))
         XCTAssertEqual(try packetIPAddress("2001:0DB8:0:0:0:0:0:1").rawValue, "2001:db8::1")
+    }
+
+    func testAbsentProtocolStackRemainsUnknownOnlyForNonNetworkRecords() throws {
+        let artifact = try foundationArtifact(source: .unknown, hashDigit: "c")
+        let values: [TSharkField: [String]] = [.frameNumber: ["1"], .frameTimeEpoch: ["1700000000.0"], .frameLength: ["64"]]
+        let record = try decodePacketRecord(packet: DecodedPacket(values: values), artifact: artifact)
+        XCTAssertTrue(record.protocolStack.isEmpty)
+        XCTAssertEqual(record.process.state, .unknown)
+        XCTAssertNil(record.transport)
+
+        var networkValues = values
+        networkValues[.ipv4Source] = ["192.0.2.1"]
+        XCTAssertThrowsError(try decodePacketRecord(packet: DecodedPacket(values: networkValues), artifact: artifact)) { error in
+            guard case PacketDomainError.invalidField(field: .frameProtocols, detail: _) = error else {
+                return XCTFail("Missing network protocol stack was accepted: \(error)")
+            }
+        }
+        networkValues[.ipv4Source] = nil
+        networkValues[.ipv4TTL] = ["64"]
+        XCTAssertThrowsError(try decodePacketRecord(packet: DecodedPacket(values: networkValues), artifact: artifact)) { error in
+            guard case PacketDomainError.invalidField(field: .frameProtocols, detail: _) = error else {
+                return XCTFail("Missing protocol stack hid a decoded IP field: \(error)")
+            }
+        }
     }
 
     func testSessionGroupingIsBidirectionalAndScopedByMetadataAndArtifact() throws {
